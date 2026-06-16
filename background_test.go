@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/boltdb/bolt"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/db"
+	bolt "go.etcd.io/bbolt"
 )
 
 func setupBackgroundTestDB(t *testing.T) {
@@ -18,9 +18,6 @@ func setupBackgroundTestDB(t *testing.T) {
 }
 
 func TestExpireCleanOnceSyncsAfterCommit(t *testing.T) {
-	if raceEnabled {
-		t.Skip("bolt v1.3.1 trips checkptr under -race on this toolchain")
-	}
 	setupBackgroundTestDB(t)
 
 	const (
@@ -70,9 +67,6 @@ func TestExpireCleanOnceSyncsAfterCommit(t *testing.T) {
 }
 
 func TestTickUpdateOnceLimitsWorkers(t *testing.T) {
-	if raceEnabled {
-		t.Skip("bolt v1.3.1 trips checkptr under -race on this toolchain")
-	}
 	setupBackgroundTestDB(t)
 
 	const bucket = "tick-update-test"

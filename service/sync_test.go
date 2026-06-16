@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/boltdb/bolt"
 	"github.com/daeuniverse/softwind/protocol"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/manager"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/model"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestServerSyncBoxCloseStopsBackgrounds(t *testing.T) {

@@ -3,7 +3,6 @@ module github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa
 go 1.26.4
 
 require (
-	github.com/boltdb/bolt v1.3.1
 	github.com/cloudflare/cloudflare-go v0.26.0
 	github.com/daeuniverse/softwind v0.0.0-20230812184754-be18b79aaa16
 	github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn v1.4.3
@@ -18,6 +17,7 @@ require (
 	github.com/stevenroose/gonfig v0.1.5
 	github.com/v2rayA/beego/v2 v2.0.7
 	github.com/yl2chen/cidranger v1.0.2
+	go.etcd.io/bbolt v1.4.3
 	golang.org/x/net v0.14.0
 	gopkg.in/tucnak/telebot.v2 v2.5.0
 )
@@ -64,8 +64,8 @@ require (
 	golang.org/x/crypto v0.12.0 // indirect
 	golang.org/x/exp v0.0.0-20230811145659-89c5cff77bcb // indirect
 	golang.org/x/mod v0.12.0 // indirect
-	golang.org/x/sync v0.3.0 // indirect
-	golang.org/x/sys v0.11.0 // indirect
+	golang.org/x/sync v0.10.0 // indirect
+	golang.org/x/sys v0.29.0 // indirect
 	golang.org/x/text v0.12.0 // indirect
 	golang.org/x/time v0.3.0 // indirect
 	golang.org/x/tools v0.12.0 // indirect

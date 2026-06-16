@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/boltdb/bolt"
 	"github.com/daeuniverse/softwind/netproxy"
 	"github.com/daeuniverse/softwind/protocol/direct"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
@@ -21,6 +20,7 @@ import (
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/ipip"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/log"
 	jsoniter "github.com/json-iterator/go"
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/net/proxy"
 )
 

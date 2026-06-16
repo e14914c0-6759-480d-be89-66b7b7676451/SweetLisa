@@ -6,13 +6,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/boltdb/bolt"
 	"github.com/daeuniverse/softwind/protocol"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/db"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/model"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/nameserver"
 	jsoniter "github.com/json-iterator/go"
+	bolt "go.etcd.io/bbolt"
 )
 
 const testNameserver = "service-test-nameserver"
@@ -89,9 +89,6 @@ func TestMain(m *testing.M) {
 }
 
 func TestRegisterServerRemovesDNSAfterCommitWithDeadline(t *testing.T) {
-	if raceEnabled {
-		t.Skip("bolt v1.3.1 trips checkptr under -race on this toolchain")
-	}
 	const ticket = "server-ticket"
 
 	if err := db.DB().Update(func(tx *bolt.Tx) error {

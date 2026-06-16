@@ -2,7 +2,7 @@ package db
 
 import (
 	"fmt"
-	"github.com/boltdb/bolt"
+	bolt "go.etcd.io/bbolt"
 	"log"
 	"path"
 )
@@ -10,7 +10,7 @@ import (
 var (
 	ErrKeyNotFound = fmt.Errorf("key not found")
 
-	db   *bolt.DB
+	db *bolt.DB
 )
 
 func InitDB(confDir string) {
