@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/nameserver"
@@ -33,7 +34,15 @@ func New(token string) (nameserver.Nameserver, error) {
 }
 
 type Cloudflare struct {
-	api *cloudflare.API
+	api cloudflareAPI
+}
+
+type cloudflareAPI interface {
+	ZoneIDByName(zoneName string) (string, error)
+	DNSRecords(ctx context.Context, zoneID string, rr cloudflare.DNSRecord) ([]cloudflare.DNSRecord, error)
+	UpdateDNSRecord(ctx context.Context, zoneID, recordID string, rr cloudflare.DNSRecord) error
+	CreateDNSRecord(ctx context.Context, zoneID string, rr cloudflare.DNSRecord) (*cloudflare.DNSRecordResponse, error)
+	DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error
 }
 
 func (c *Cloudflare) Assign(ctx context.Context, domain string, strIP string) error {
@@ -95,15 +104,20 @@ func (c *Cloudflare) RemoveRecords(ctx context.Context, domain string) error {
 		return err
 	}
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var deleteErr error
 	for _, record := range records {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
 			e := c.api.DeleteDNSRecord(ctx, zoneID, id)
 			if e != nil {
-				err = e
+				mu.Lock()
+				deleteErr = errors.Join(deleteErr, e)
+				mu.Unlock()
 			}
 		}(record.ID)
 	}
-	return err
+	wg.Wait()
+	return deleteErr
 }

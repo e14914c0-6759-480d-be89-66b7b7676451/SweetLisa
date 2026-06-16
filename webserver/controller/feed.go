@@ -7,6 +7,19 @@ import (
 	"strings"
 )
 
+func feedContentType(ext string) (string, bool) {
+	switch strings.ToLower(ext) {
+	case ".atom":
+		return "application/atom+xml", true
+	case ".rss":
+		return "application/rss+xml", true
+	case ".json":
+		return "application/feed+json", true
+	default:
+		return "", false
+	}
+}
+
 func GetChatFeed(ctx *gin.Context) {
 	chatIdentifier, ext := SplitChatIdentifier(ctx)
 	var (
@@ -30,6 +43,7 @@ func GetChatFeed(ctx *gin.Context) {
 		common.ResponseError(ctx, err)
 		return
 	}
-	ctx.Header("Content-Type", "application/rss+xml")
+	contentType, _ := feedContentType(ext)
+	ctx.Header("Content-Type", contentType)
 	ctx.Writer.WriteString(str)
 }

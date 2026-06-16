@@ -46,6 +46,23 @@ func hostValidator(str string) error {
 	return nil
 }
 
+func waitForDNSRecord(ctx context.Context, domain string, lookup func(string) ([]string, error), interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		ips, err := lookup(domain)
+		if err == nil && len(ips) > 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // PostRegister registers a server
 func PostRegister(c *gin.Context) {
 	var req model.Server
@@ -80,20 +97,17 @@ func PostRegister(c *gin.Context) {
 			domain, err := common.HostToSNI(model.GetFirstHost(req.Hosts), conf.Host)
 			if err != nil {
 				log.Error("%v", err)
+				return
 			}
 			log.Info("TLS SNI is %v", domain)
 
 			log.Info("Waiting for DNS record")
-			t := time.Now()
-			for {
-				ips, _ := resolver.LookupHost(domain)
-				if len(ips) > 0 {
-					break
-				}
-				if time.Since(t) > time.Minute {
-					log.Error("timeout for waiting for DNS record")
-				}
-				time.Sleep(500 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			err = waitForDNSRecord(ctx, domain, resolver.LookupHost, 500*time.Millisecond)
+			cancel()
+			if err != nil {
+				log.Error("timeout for waiting for DNS record: %v", err)
+				return
 			}
 			log.Info("Found DNS record")
 		}

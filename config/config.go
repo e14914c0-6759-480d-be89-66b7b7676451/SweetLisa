@@ -29,16 +29,24 @@ type Params struct {
 
 var params Params
 
+func hasGoTestFlags() bool {
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "-test.") {
+			return true
+		}
+	}
+	return false
+}
+
 func initFunc() {
 	err := gonfig.Load(&params, gonfig.Conf{
 		FileDisable:       true,
-		FlagIgnoreUnknown: false,
+		FlagDisable:       hasGoTestFlags(),
+		FlagIgnoreUnknown: true,
 		EnvPrefix:         "LISA_",
 	})
 	if err != nil {
-		if err.Error() != "unexpected word while parsing flags: '-test.v'" {
-			log2.Fatal(err)
-		}
+		log2.Fatal(err)
 	}
 	// replace all dots of the filename with underlines
 	params.Config = filepath.Join(

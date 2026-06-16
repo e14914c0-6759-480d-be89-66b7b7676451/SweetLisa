@@ -19,24 +19,27 @@ type DialerConverter struct {
 }
 
 func (d *DialerConverter) DialContext(ctx context.Context, network, addr string) (c netproxy.Conn, err error) {
-	var done = make(chan struct{})
+	type dialResult struct {
+		conn netproxy.Conn
+		err  error
+	}
+	done := make(chan dialResult, 1)
 	go func() {
-		c, err = d.Dialer.Dial(network, addr)
-		if err != nil {
-			return
-		}
+		conn, err := d.Dialer.Dial(network, addr)
 		select {
 		case <-ctx.Done():
-			_ = c.Close()
+			if conn != nil {
+				_ = conn.Close()
+			}
 		default:
-			close(done)
+			done <- dialResult{conn: conn, err: err}
 		}
 	}()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-done:
-		return c, err
+	case result := <-done:
+		return result.conn, result.err
 	}
 }
 
