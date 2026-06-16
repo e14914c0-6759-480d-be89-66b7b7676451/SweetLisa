@@ -1,6 +1,6 @@
 module github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa
 
-go 1.20
+go 1.21
 
 require (
 	github.com/boltdb/bolt v1.3.1
