@@ -8,12 +8,11 @@ import (
 	"net"
 	"time"
 
-	"github.com/daeuniverse/softwind/ciphers"
-	"github.com/daeuniverse/softwind/common"
-	"github.com/daeuniverse/softwind/netproxy"
-	"github.com/daeuniverse/softwind/protocol"
-	"github.com/daeuniverse/softwind/protocol/direct"
-	ss "github.com/daeuniverse/softwind/protocol/shadowsocks"
+	"github.com/daeuniverse/outbound/ciphers"
+	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
+	ss "github.com/daeuniverse/outbound/protocol/shadowsocks"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/manager"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/model"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/log"
@@ -48,9 +47,7 @@ func (s *Shadowsocks) GetTurn(ctx context.Context, cmd protocol.MetadataCmd, bod
 	}
 	dialer := s.dialer
 	if dialer == nil {
-		dialer = &netproxy.ContextDialerConverter{
-			Dialer: direct.SymmetricDirect,
-		}
+		dialer = direct.SymmetricDirect
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(s.arg.Host, s.arg.Port))
 	if err != nil {

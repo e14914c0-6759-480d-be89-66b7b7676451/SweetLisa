@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daeuniverse/softwind/protocol"
+	"github.com/daeuniverse/outbound/protocol"
 	common2 "github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
 )
@@ -15,7 +15,16 @@ import (
 const (
 	BucketServer    = "server"
 	MaxFailureCount = 10
+	ProtocolAnyTLS  = protocol.Protocol("anytls")
 )
+
+func ProtocolValid(p protocol.Protocol) bool {
+	return p.Valid() || p == ProtocolAnyTLS
+}
+
+func ProtocolWithTLS(p protocol.Protocol) bool {
+	return p.WithTLS() || p == ProtocolAnyTLS
+}
 
 type Server struct {
 	// Every server should have a server ticket, which should be included in each API interactions
@@ -163,6 +172,16 @@ func GetUserArgument(serverTicket, userTicket string, mngrArg Argument) Argument
 			Password: common.StringToUUID5(serverTicket + ":" + userTicket),
 			Method:   mngrArg.Method,
 		}
+	case ProtocolAnyTLS:
+		h := sha1.New()
+		h.Write([]byte(serverTicket))
+		h.Write([]byte(userTicket))
+		b := h.Sum(nil)
+		return Argument{
+			Protocol: mngrArg.Protocol,
+			Password: common.Base62Encoder.Encode(b)[:21],
+			Method:   mngrArg.Method,
+		}
 	default:
 		return Argument{Protocol: protocol.ProtocolShadowsocks}
 	}
@@ -192,6 +211,17 @@ func GetRelayUserArgument(serverTicket, relayTicket, userTicket string, mngrArg 
 			Protocol: mngrArg.Protocol,
 			Username: common.StringToUUID5(serverTicket + "|uuid|" + relayTicket + "|uuid|" + userTicket),
 			Password: common.StringToUUID5(serverTicket + ":" + relayTicket + ":" + userTicket),
+			Method:   mngrArg.Method,
+		}
+	case ProtocolAnyTLS:
+		h := sha1.New()
+		h.Write([]byte(serverTicket))
+		h.Write([]byte(relayTicket))
+		h.Write([]byte(userTicket))
+		b := h.Sum(nil)
+		return Argument{
+			Protocol: mngrArg.Protocol,
+			Password: common.Base62Encoder.Encode(b)[:21],
 			Method:   mngrArg.Method,
 		}
 	default:

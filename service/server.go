@@ -131,7 +131,7 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 							log.Error("AddFeedServer:", err)
 						}
 						// remove old records
-						if old.Argument.Protocol.WithTLS() || model.GetFirstHost(old.Hosts) != model.GetFirstHost(server.Hosts) {
+						if model.ProtocolWithTLS(old.Argument.Protocol) || model.GetFirstHost(old.Hosts) != model.GetFirstHost(server.Hosts) {
 							domain, e := common.HostToSNI(model.GetFirstHost(old.Hosts), config.GetConfig().Host)
 							if e != nil {
 								log.Warn("RemoveRecords: %v", e)

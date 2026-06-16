@@ -12,10 +12,10 @@ import (
 	"net"
 	"time"
 
-	"github.com/daeuniverse/softwind/netproxy"
-	"github.com/daeuniverse/softwind/protocol"
-	"github.com/daeuniverse/softwind/protocol/direct"
-	"github.com/daeuniverse/softwind/protocol/juicity"
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
+	"github.com/daeuniverse/outbound/protocol/juicity"
 	johnCommon "github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn/server"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
@@ -46,7 +46,7 @@ func New(dialer manager.Dialer, arg manager.ManageArgument) (manager.Manager, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode PinnedCertchainSha256")
 	}
-	d, err = server.NewDialer("juicity", dialer, &protocol.Header{
+	d, err = server.NewDialer("juicity", d, &protocol.Header{
 		ProxyAddress: net.JoinHostPort(arg.Host, arg.Port),
 		SNI:          "",
 		Feature1:     "bbr",
@@ -84,7 +84,7 @@ func (s *Juicity) GetTurn(ctx context.Context, cmd protocol.MetadataCmd, body []
 		log.Trace("GetTurn(juicity): to: %v, len(body): %v", net.JoinHostPort(s.arg.Host, s.arg.Port), len(body))
 	}
 
-	conn, err := s.dialer.DialCmdMsg(cmd)
+	conn, err := s.dialer.DialCmdMsg(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}

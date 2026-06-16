@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/daeuniverse/softwind/protocol"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn/server"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
@@ -268,6 +268,23 @@ func GetSubscription(c *gin.Context) {
 						mutex.Lock()
 						lines[cntForLine] = s.ExportToURL()
 						mutex.Unlock()
+					case model.ProtocolAnyTLS:
+						sni, err := registrationTLSName(arg, hostForLine)
+						if err != nil {
+							log.Warn("anytls sni: %v", err)
+							return
+						}
+						s := sharing_link.AnyTLS{
+							Name:     NameToShow(svrForLine, showQuota, noQuota),
+							Server:   hostForLine,
+							Port:     svrForLine.Port,
+							Password: arg.Password,
+							Sni:      sni,
+							Insecure: anyTLSInsecure(arg.Method),
+						}
+						mutex.Lock()
+						lines[cntForLine] = s.ExportToURL()
+						mutex.Unlock()
 					default:
 						log.Warn("unexpected protocol: %v", arg.Protocol)
 					}
@@ -358,6 +375,23 @@ func GetSubscription(c *gin.Context) {
 							mutex.Lock()
 							lines[cntForLine] = s.ExportToURL()
 							mutex.Unlock()
+						case model.ProtocolAnyTLS:
+							sni, err := registrationTLSName(arg, hostForLine)
+							if err != nil {
+								log.Warn("anytls sni: %v", err)
+								return
+							}
+							s := sharing_link.AnyTLS{
+								Name:     fmt.Sprintf("%v -> %v", NameToShow(relayForLine, showQuota, noQuota), NameToShow(svrForLine, showQuota, noQuota)),
+								Server:   hostForLine,
+								Port:     relayForLine.Port,
+								Password: arg.Password,
+								Sni:      sni,
+								Insecure: anyTLSInsecure(arg.Method),
+							}
+							mutex.Lock()
+							lines[cntForLine] = s.ExportToURL()
+							mutex.Unlock()
 						default:
 							log.Warn("unexpected protocol: %v", arg.Protocol)
 						}
@@ -417,6 +451,19 @@ func ServerNetTypeContext(ctx context.Context, server string) (typ uint8) {
 		typ = 2
 	}
 	return typ
+}
+
+func anyTLSInsecure(method string) *bool {
+	switch common.SimplyGetParam(method, "insecure") {
+	case "1":
+		insecure := true
+		return &insecure
+	case "0":
+		insecure := false
+		return &insecure
+	default:
+		return nil
+	}
 }
 
 func ResponseError(c *gin.Context, err error) {

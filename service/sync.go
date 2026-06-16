@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/daeuniverse/softwind/netproxy"
-	"github.com/daeuniverse/softwind/protocol/direct"
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/db"
@@ -308,36 +308,28 @@ func ReqSyncPassagesByChatIdentifier(tx *bolt.Tx, chatIdentifier string, include
 }
 
 // ChooseDialer choose CNProxy dialer for servers in China, and net.Dialer for others
-func ChooseDialer(server model.Server) netproxy.ContextDialer {
+func ChooseDialer(server model.Server) netproxy.Dialer {
 	cnDialer, err := GetCNProxyDialer()
 	if err != nil {
 		if !errors.Is(err, CNProxyNotSetErr) {
 			log.Warn("ChooseDialer: %v", err)
 		}
-		return &netproxy.ContextDialerConverter{
-			Dialer: direct.SymmetricDirect,
-		}
+		return direct.SymmetricDirect
 	}
 	ip := model.GetFirstHost(server.Hosts)
 	if net.ParseIP(ip) == nil {
 		ips, err := net.LookupHost(ip)
 		if err != nil {
 			log.Debug("ChooseDialer: %v", err)
-			return &netproxy.ContextDialerConverter{
-				Dialer: direct.SymmetricDirect,
-			}
+			return direct.SymmetricDirect
 		}
 		ip = ips[0]
 	}
 	if !ipip.IsChinaIPLookupTable(ip) {
-		return &netproxy.ContextDialerConverter{
-			Dialer: direct.SymmetricDirect,
-		}
+		return direct.SymmetricDirect
 	}
 	log.Trace("ChooseDialer: use CN-proxy for %v", ip)
-	return &netproxy.ContextDialerConverter{Dialer: &manager.DialerConverter{
-		Dialer: cnDialer,
-	}}
+	return &manager.DialerConverter{Dialer: cnDialer}
 }
 
 func GetCNProxyDialer() (proxy.Dialer, error) {

@@ -9,11 +9,10 @@ import (
 	"net"
 	"time"
 
-	"github.com/daeuniverse/softwind/netproxy"
-	"github.com/daeuniverse/softwind/protocol"
-	"github.com/daeuniverse/softwind/protocol/direct"
-	"github.com/daeuniverse/softwind/protocol/vmess"
-	"github.com/daeuniverse/softwind/transport/grpc"
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
+	"github.com/daeuniverse/outbound/protocol/vmess"
+	"github.com/daeuniverse/outbound/transport/grpc"
 	johnLog "github.com/e14914c0-6759-480d-be89-66b7b7676451/BitterJohn/pkg/log"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
@@ -81,9 +80,7 @@ func (s *VMess) GetTurn(ctx context.Context, cmd protocol.MetadataCmd, body []by
 	addr := net.JoinHostPort(s.arg.Host, s.arg.Port)
 	dialer := s.dialer
 	if dialer == nil {
-		dialer = &netproxy.ContextDialerConverter{
-			Dialer: direct.SymmetricDirect,
-		}
+		dialer = direct.SymmetricDirect
 	}
 	if s.protocol == protocol.ProtocolVMessTlsGrpc {
 		sni, err := common.HostToSNI(s.arg.Host, s.arg.RootDomain)

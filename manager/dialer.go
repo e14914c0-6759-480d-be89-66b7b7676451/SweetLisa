@@ -3,14 +3,18 @@ package manager
 import (
 	"context"
 
-	"github.com/daeuniverse/softwind/netproxy"
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol/direct"
 	"golang.org/x/net/proxy"
 )
+
+func init() {
+	direct.InitDirectDialers("")
+}
 
 // Dialer is used to create connection.
 type Dialer interface {
 	// DialContext connects to the given address
-	Dial(network, addr string) (c netproxy.Conn, err error)
 	DialContext(ctx context.Context, network, addr string) (c netproxy.Conn, err error)
 }
 
@@ -59,8 +63,4 @@ func (d *DialerConverter) DialContext(ctx context.Context, network, addr string)
 	case result := <-done:
 		return result.conn, result.err
 	}
-}
-
-func (d *DialerConverter) Dial(network, addr string) (c netproxy.Conn, err error) {
-	return d.Dialer.Dial(network, addr)
 }

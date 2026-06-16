@@ -7,7 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/protocol/direct"
 )
+
+func TestOutboundDirectDialerInitialized(t *testing.T) {
+	if direct.SymmetricDirect == nil {
+		t.Fatal("direct.SymmetricDirect is nil")
+	}
+}
 
 type closeTrackingConn struct {
 	net.Conn

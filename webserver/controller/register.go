@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/model"
@@ -63,6 +64,24 @@ func waitForDNSRecord(ctx context.Context, domain string, lookup func(context.Co
 	}
 }
 
+func registerProtocolValid(proto protocol.Protocol) bool {
+	return model.ProtocolValid(proto)
+}
+
+func registerProtocolWithTLS(proto protocol.Protocol) bool {
+	return model.ProtocolWithTLS(proto)
+}
+
+func registrationTLSName(arg model.Argument, host string) (string, error) {
+	if arg.Protocol == model.ProtocolAnyTLS {
+		sni := common.SimplyGetParam(arg.Method, "sni")
+		if sni != "" {
+			return sni, nil
+		}
+	}
+	return common.HostToSNI(host, config.GetConfig().Host)
+}
+
 // PostRegister registers a server
 func PostRegister(c *gin.Context) {
 	var req model.Server
@@ -73,14 +92,21 @@ func PostRegister(c *gin.Context) {
 	// required info
 	if req.Hosts == "" ||
 		req.Port == 0 ||
-		!req.Argument.Protocol.Valid() ||
+		!registerProtocolValid(req.Argument.Protocol) ||
 		req.Name == "" ||
 		hostsValidator(req.Hosts) != nil {
-		if !req.Argument.Protocol.Valid() {
+		if !registerProtocolValid(req.Argument.Protocol) {
 			log.Debug("Register: bad request: %v", req)
 		}
 		common.ResponseBadRequestError(c)
 		return
+	}
+	if registerProtocolWithTLS(req.Argument.Protocol) {
+		if _, err := registrationTLSName(req.Argument, model.GetFirstHost(req.Hosts)); err != nil {
+			log.Debug("Register: bad request: %v: %v", req, err)
+			common.ResponseBadRequestError(c)
+			return
+		}
 	}
 	// verify the server ticket
 	ticObj := c.MustGet("TicketObj").(*model.Ticket)
@@ -91,10 +117,9 @@ func PostRegister(c *gin.Context) {
 		return
 	}
 	go func(req model.Server, chatIdentifier string) {
-		conf := config.GetConfig()
-		if req.Argument.Protocol.WithTLS() {
+		if registerProtocolWithTLS(req.Argument.Protocol) {
 			// waiting for the record
-			domain, err := common.HostToSNI(model.GetFirstHost(req.Hosts), conf.Host)
+			domain, err := registrationTLSName(req.Argument, model.GetFirstHost(req.Hosts))
 			if err != nil {
 				log.Error("%v", err)
 				return
@@ -140,9 +165,10 @@ func PostRegister(c *gin.Context) {
 	}(req, ticObj.ChatIdentifier)
 
 	// assign subdomain for tls
-	if conf := config.GetConfig(); conf.NameserverName != "" && conf.NameserverToken != "" && req.Argument.Protocol.WithTLS() {
+	if conf := config.GetConfig(); conf.NameserverName != "" && conf.NameserverToken != "" && registerProtocolWithTLS(req.Argument.Protocol) {
 		host := model.GetFirstHost(req.Hosts)
-		if ip, e := netip.ParseAddr(host); e == nil {
+		hasExplicitAnyTLSSNI := req.Argument.Protocol == model.ProtocolAnyTLS && common.SimplyGetParam(req.Argument.Method, "sni") != ""
+		if ip, e := netip.ParseAddr(host); e == nil && !hasExplicitAnyTLSSNI {
 			if e = service.AssignSubDomain(ip); e != nil {
 				log.Warn("failed to assign subdomain: %v", e)
 			}
