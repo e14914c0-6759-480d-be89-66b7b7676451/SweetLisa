@@ -37,6 +37,8 @@ type Cloudflare struct {
 	api cloudflareAPI
 }
 
+const removeRecordsDeleteConcurrency = 8
+
 type cloudflareAPI interface {
 	ZoneIDByName(zoneName string) (string, error)
 	DNSRecords(ctx context.Context, zoneID string, rr cloudflare.DNSRecord) ([]cloudflare.DNSRecord, error)
@@ -103,21 +105,40 @@ func (c *Cloudflare) RemoveRecords(ctx context.Context, domain string) error {
 	if err != nil {
 		return err
 	}
+	if len(records) == 0 {
+		return nil
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var deleteErr error
-	for _, record := range records {
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			e := c.api.DeleteDNSRecord(ctx, zoneID, id)
-			if e != nil {
-				mu.Lock()
-				deleteErr = errors.Join(deleteErr, e)
-				mu.Unlock()
-			}
-		}(record.ID)
+
+	deleteRecord := func(id string) {
+		e := c.api.DeleteDNSRecord(ctx, zoneID, id)
+		if e != nil {
+			mu.Lock()
+			deleteErr = errors.Join(deleteErr, e)
+			mu.Unlock()
+		}
 	}
+
+	workers := removeRecordsDeleteConcurrency
+	if len(records) < workers {
+		workers = len(records)
+	}
+	jobs := make(chan string)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				deleteRecord(id)
+			}
+		}()
+	}
+	for _, record := range records {
+		jobs <- record.ID
+	}
+	close(jobs)
 	wg.Wait()
 	return deleteErr
 }

@@ -19,6 +19,13 @@ type DialerConverter struct {
 }
 
 func (d *DialerConverter) DialContext(ctx context.Context, network, addr string) (c netproxy.Conn, err error) {
+	if contextDialer, ok := d.Dialer.(proxy.ContextDialer); ok {
+		return contextDialer.DialContext(ctx, network, addr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	type dialResult struct {
 		conn netproxy.Conn
 		err  error
@@ -26,18 +33,29 @@ func (d *DialerConverter) DialContext(ctx context.Context, network, addr string)
 	done := make(chan dialResult, 1)
 	go func() {
 		conn, err := d.Dialer.Dial(network, addr)
-		select {
-		case <-ctx.Done():
-			if conn != nil {
-				_ = conn.Close()
-			}
-		default:
-			done <- dialResult{conn: conn, err: err}
-		}
+		done <- dialResult{conn: conn, err: err}
 	}()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		select {
+		case result := <-done:
+			if result.conn != nil {
+				_ = result.conn.Close()
+				return nil, ctx.Err()
+			}
+			if result.err != nil {
+				return nil, result.err
+			}
+			return nil, ctx.Err()
+		default:
+			go func() {
+				result := <-done
+				if result.conn != nil {
+					_ = result.conn.Close()
+				}
+			}()
+			return nil, ctx.Err()
+		}
 	case result := <-done:
 		return result.conn, result.err
 	}

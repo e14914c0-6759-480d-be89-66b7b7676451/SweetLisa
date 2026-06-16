@@ -8,6 +8,7 @@ import (
 )
 
 var DefaultResolver *net.Resolver
+var systemLookupHost = net.DefaultResolver.LookupHost
 
 var dnsServers = []struct {
 	addr    string
@@ -37,11 +38,15 @@ func init() {
 	}
 }
 
-func LookupHost(host string) (addrs []string, err error) {
-	addrs, err = net.LookupHost(host)
+func LookupHostContext(ctx context.Context, host string) (addrs []string, err error) {
+	addrs, err = systemLookupHost(ctx, host)
 	lookupAgain := len(addrs) == 0 || err != nil
 	if lookupAgain {
-		return DefaultResolver.LookupHost(context.Background(), host)
+		return DefaultResolver.LookupHost(ctx, host)
 	}
 	return addrs, err
+}
+
+func LookupHost(host string) (addrs []string, err error) {
+	return LookupHostContext(context.Background(), host)
 }

@@ -2,6 +2,7 @@ package ipip
 
 import (
 	"bufio"
+	"context"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/log"
 	"github.com/yl2chen/cidranger"
 	"net"
@@ -11,6 +12,13 @@ import (
 )
 
 const CNListURL = "https://github.com/17mon/china_ip_list/raw/master/china_ip_list.txt"
+
+const (
+	cnListUpdateInterval = 5 * 24 * time.Hour
+	cnListHTTPTimeout    = 30 * time.Second
+)
+
+var cnListHTTPClient = &http.Client{Timeout: cnListHTTPTimeout}
 
 // ChinaIPList is from https://github.com/17mon/china_ip_list/blob/master/china_ip_list.txt
 var ChinaIPList = []string{
@@ -6104,46 +6112,57 @@ func init() {
 			panic(err)
 		}
 	}
-	go updateCNListBackground()
+	go updateCNListBackground(context.Background())
 }
 
-func updateCNListBackground() {
+func updateCNListBackground(ctx context.Context) {
 	// update every 5 days
-	tick := time.Tick(5 * 24 * time.Hour)
-nextLoop:
-	for range tick {
-		resp, err := http.Get(CNListURL)
-		if err != nil {
-			continue
+	ticker := time.NewTicker(cnListUpdateInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			updateCNList(ctx, cnListHTTPClient, CNListURL)
 		}
-		if resp.StatusCode != 200 {
-			resp.Body.Close()
-			continue
-		}
-		buf := bufio.NewReader(resp.Body)
-		nt := cidranger.NewPCTrieRanger()
-		for {
-			line, _, err := buf.ReadLine()
-			if err != nil {
-				// end of file
-				break
-			}
-			_, ipNet, err := net.ParseCIDR(string(line))
-			if err != nil {
-				resp.Body.Close()
-				log.Warn("failed to update CNList: %v", err)
-				continue nextLoop
-			}
-			if err := nt.Insert(cidranger.NewBasicRangerEntry(*ipNet)); err != nil {
-				resp.Body.Close()
-				log.Warn("failed to update CNList: %v", err)
-				continue nextLoop
-			}
-		}
-		muCNList.Lock()
-		t = nt
-		muCNList.Unlock()
 	}
+}
+
+func updateCNList(ctx context.Context, client *http.Client, url string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	buf := bufio.NewReader(resp.Body)
+	nt := cidranger.NewPCTrieRanger()
+	for {
+		line, _, err := buf.ReadLine()
+		if err != nil {
+			// end of file
+			break
+		}
+		_, ipNet, err := net.ParseCIDR(string(line))
+		if err != nil {
+			log.Warn("failed to update CNList: %v", err)
+			return
+		}
+		if err := nt.Insert(cidranger.NewBasicRangerEntry(*ipNet)); err != nil {
+			log.Warn("failed to update CNList: %v", err)
+			return
+		}
+	}
+	muCNList.Lock()
+	t = nt
+	muCNList.Unlock()
 }
 
 func IsChinaIPLookupTable(ip string) bool {

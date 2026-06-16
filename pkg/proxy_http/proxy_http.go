@@ -2,12 +2,16 @@ package proxy_http
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"fmt"
-	"golang.org/x/net/proxy"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
+	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 func init() {
@@ -24,6 +28,11 @@ func (direct) Dial(network, addr string) (net.Conn, error) {
 	return net.Dial(network, addr)
 }
 
+func (direct) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
 // httpsDialer
 type httpsDialer struct{}
 
@@ -37,6 +46,11 @@ func (d httpsDialer) Dial(network, addr string) (c net.Conn, err error) {
 		return nil, err
 	}
 	return
+}
+
+func (d httpsDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	tlsDialer := tls.Dialer{Config: TlsConfig}
+	return tlsDialer.DialContext(ctx, network, addr)
 }
 
 // proxyWithHttp is an HTTP/HTTPS connect proxy.
@@ -66,9 +80,24 @@ func newHTTPProxy(uri *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {
 }
 
 func (s *httpProxy) Dial(network, addr string) (net.Conn, error) {
+	return s.DialContext(context.Background(), network, addr)
+}
+
+func (s *httpProxy) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// Dial and create the https client connection.
-	c, err := s.forward.Dial("tcp", s.host)
+	c, err := dialContext(ctx, s.forward, "tcp", s.host)
 	if err != nil {
+		return nil, err
+	}
+
+	clearDeadline, err := bindConnToContext(ctx, c)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	defer clearDeadline()
+	if err := ctx.Err(); err != nil {
+		c.Close()
 		return nil, err
 	}
 
@@ -96,7 +125,7 @@ func (s *httpProxy) Dial(network, addr string) (net.Conn, error) {
 	err = req.Write(c)
 	if err != nil {
 		c.Close()
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 
 	resp, err := http.ReadResponse(bufio.NewReader(c), req)
@@ -105,7 +134,7 @@ func (s *httpProxy) Dial(network, addr string) (net.Conn, error) {
 			resp.Body.Close()
 		}
 		c.Close()
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -115,6 +144,88 @@ func (s *httpProxy) Dial(network, addr string) (net.Conn, error) {
 	}
 
 	return c, nil
+}
+
+func dialContext(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+		return contextDialer.DialContext(ctx, network, addr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan dialResult, 1)
+	go func() {
+		conn, err := dialer.Dial(network, addr)
+		done <- dialResult{conn: conn, err: err}
+	}()
+
+	select {
+	case result := <-done:
+		return result.conn, result.err
+	case <-ctx.Done():
+		select {
+		case result := <-done:
+			if result.conn != nil {
+				result.conn.Close()
+				return nil, ctx.Err()
+			}
+			if result.err != nil {
+				return nil, result.err
+			}
+			return nil, ctx.Err()
+		default:
+			go func() {
+				result := <-done
+				if result.conn != nil {
+					result.conn.Close()
+				}
+			}()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func bindConnToContext(ctx context.Context, c net.Conn) (func(), error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := c.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+	}
+
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			_ = c.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			close(done)
+			<-watcherDone
+			_ = c.SetDeadline(time.Time{})
+		})
+	}, nil
+}
+
+func contextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 func FromURL(u *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {

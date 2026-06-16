@@ -267,112 +267,159 @@ func SyncAll() {
 	wg.Wait()
 }
 
+var serviceReqSyncPassagesByChatIdentifier = service.ReqSyncPassagesByChatIdentifier
+var reqSyncPassagesByChatIdentifier = serviceReqSyncPassagesByChatIdentifier
+
 func ExpireCleanBackground(bucket string, cleanInterval time.Duration, f func(tx *bolt.Tx, b []byte, now time.Time) (clean bool, chatToSync []string)) func() {
 	return func() {
-		tick := time.Tick(cleanInterval)
-		for now := range tick {
-			if err := db.DB().Update(func(tx *bolt.Tx) error {
-				bkt, err := tx.CreateBucketIfNotExists([]byte(bucket))
-				if err != nil {
-					return err
-				}
-				var listClean [][]byte
-				var chatToSync []string
-				if err = bkt.ForEach(func(k, b []byte) error {
-					clean, chat := f(tx, b, now)
-					if clean {
-						listClean = append(listClean, k)
-					}
-					chatToSync = append(chatToSync, chat...)
-					return nil
-				}); err != nil {
-					return err
-				}
-				for _, k := range listClean {
-					if err = bkt.Delete(k); err != nil {
-						return err
-					}
-				}
-				chatToSync = common.Deduplicate(chatToSync)
-				for _, chatIdentifier := range chatToSync {
-					if err := service.ReqSyncPassagesByChatIdentifier(nil, chatIdentifier, true); err != nil {
-						log.Warn("sync passages: %v: chat: %v", err, chatIdentifier)
-					}
-				}
-				return nil
-			}); err != nil {
+		ticker := time.NewTicker(cleanInterval)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			if err := expireCleanOnce(bucket, now, f); err != nil {
 				log.Warn("Clean bucket %v: %v", bucket, err)
 			}
 		}
 	}
 }
 
+func expireCleanOnce(bucket string, now time.Time, f func(tx *bolt.Tx, b []byte, now time.Time) (clean bool, chatToSync []string)) error {
+	var chatToSync []string
+	if err := db.DB().Update(func(tx *bolt.Tx) error {
+		bkt, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		var listClean [][]byte
+		if err = bkt.ForEach(func(k, b []byte) error {
+			clean, chat := f(tx, b, now)
+			if clean {
+				listClean = append(listClean, k)
+			}
+			chatToSync = append(chatToSync, chat...)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range listClean {
+			if err = bkt.Delete(k); err != nil {
+				return err
+			}
+		}
+		chatToSync = common.Deduplicate(chatToSync)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, chatIdentifier := range chatToSync {
+		if err := reqSyncPassagesByChatIdentifier(nil, chatIdentifier, true); err != nil {
+			log.Warn("sync passages: %v: chat: %v", err, chatIdentifier)
+		}
+	}
+	return nil
+}
+
 // TickUpdateBackground will invoke f concurrently in view mode and then invoke non-nil todos in update mode.
 func TickUpdateBackground(bucket string, interval time.Duration, f func(b []byte, now time.Time) (todo func(wtx *bolt.Tx, b []byte) []byte)) func() {
 	return func() {
-		type keyTodo struct {
-			Key  []byte
-			Todo func(wtx *bolt.Tx, b []byte) []byte
-		}
-		tick := time.Tick(interval)
-		for now := range tick {
-			go func(now time.Time) {
-				// mu protects the keysTodo
-				var mu sync.Mutex
-				var keysTodo []keyTodo
-				var wg sync.WaitGroup
-				if err := db.DB().View(func(tx *bolt.Tx) error {
-					bkt := tx.Bucket([]byte(bucket))
-					if bkt == nil {
-						return nil
-					}
-					if err := bkt.ForEach(func(k, b []byte) error {
-						wg.Add(1)
-						// k and b have their own lifecycle
-						key := make([]byte, len(k))
-						val := make([]byte, len(b))
-						copy(key, k)
-						copy(val, b)
-						go func(k, b []byte) {
-							defer wg.Done()
-							if todo := f(b, now); todo != nil {
-								mu.Lock()
-								keysTodo = append(keysTodo, keyTodo{Key: k, Todo: todo})
-								mu.Unlock()
-							}
-						}(key, val)
-						return nil
-					}); err != nil {
-						return err
-					}
-					return nil
-				}); err != nil {
-					log.Warn("TickUpdateBackground: View bucket %v: %v", bucket, err)
-				}
-				wg.Wait()
-				if len(keysTodo) == 0 {
-					return
-				}
-				if err := db.DB().Update(func(tx *bolt.Tx) error {
-					bkt, err := tx.CreateBucketIfNotExists([]byte(bucket))
-					if err != nil {
-						return err
-					}
-					for _, k := range keysTodo {
-						b := k.Todo(tx, bkt.Get(k.Key))
-						if b == nil {
-							continue
-						}
-						if err := bkt.Put(k.Key, b); err != nil {
-							log.Warn("TickUpdateBackground: Update bucket %v: %v", bucket, err)
-							continue
-						}
-					}
-					return nil
-				}); err != nil {
-					log.Warn("TickUpdateBackground: Update bucket %v: %v", bucket, err)
-				}
-			}(now)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			if err := tickUpdateOnce(bucket, now, f); err != nil {
+				log.Warn("TickUpdateBackground: %v", err)
+			}
 		}
 	}
+}
+
+var tickUpdateWorkerLimit = 8
+
+type tickUpdateKeyValue struct {
+	Key   []byte
+	Value []byte
+}
+
+type tickUpdateKeyTodo struct {
+	Key  []byte
+	Todo func(wtx *bolt.Tx, b []byte) []byte
+}
+
+func tickUpdateOnce(bucket string, now time.Time, f func(b []byte, now time.Time) (todo func(wtx *bolt.Tx, b []byte) []byte)) error {
+	var items []tickUpdateKeyValue
+	if err := db.DB().View(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket([]byte(bucket))
+		if bkt == nil {
+			return nil
+		}
+		if err := bkt.ForEach(func(k, b []byte) error {
+			key := make([]byte, len(k))
+			val := make([]byte, len(b))
+			copy(key, k)
+			copy(val, b)
+			items = append(items, tickUpdateKeyValue{Key: key, Value: val})
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("View bucket %v: %w", bucket, err)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	workerLimit := tickUpdateWorkerLimit
+	if workerLimit <= 0 {
+		workerLimit = 1
+	}
+	if workerLimit > len(items) {
+		workerLimit = len(items)
+	}
+
+	jobs := make(chan tickUpdateKeyValue)
+	var mu sync.Mutex
+	var keysTodo []tickUpdateKeyTodo
+	var wg sync.WaitGroup
+	for i := 0; i < workerLimit; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if todo := f(item.Value, now); todo != nil {
+					mu.Lock()
+					keysTodo = append(keysTodo, tickUpdateKeyTodo{Key: item.Key, Todo: todo})
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, item := range items {
+		jobs <- item
+	}
+	close(jobs)
+	wg.Wait()
+
+	if len(keysTodo) == 0 {
+		return nil
+	}
+	if err := db.DB().Update(func(tx *bolt.Tx) error {
+		bkt, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		for _, k := range keysTodo {
+			b := k.Todo(tx, bkt.Get(k.Key))
+			if b == nil {
+				continue
+			}
+			if err := bkt.Put(k.Key, b); err != nil {
+				log.Warn("TickUpdateBackground: Update bucket %v: %v", bucket, err)
+				continue
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("Update bucket %v: %w", bucket, err)
+	}
+	return nil
 }

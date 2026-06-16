@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const removeRecordsTimeout = 20 * time.Second
+
 func GetServerByTicket(tx *bolt.Tx, ticket string) (server model.Server, err error) {
 	f := func(tx *bolt.Tx) error {
 		bkt := tx.Bucket([]byte(model.BucketServer))
@@ -99,6 +101,7 @@ func AssignSubDomain(ip netip.Addr) (err error) {
 
 // RegisterServer save the server in db
 func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
+	var domainsToRemove []string
 	f := func(tx *bolt.Tx) error {
 		bkt, err := tx.CreateBucketIfNotExists([]byte(model.BucketServer))
 		if err != nil {
@@ -129,21 +132,12 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 						}
 						// remove old records
 						if old.Argument.Protocol.WithTLS() || model.GetFirstHost(old.Hosts) != model.GetFirstHost(server.Hosts) {
-							if conf := config.GetConfig(); conf.NameserverName != "" && conf.NameserverToken != "" {
-								ns, e := nameserver.NewNameserver(conf.NameserverName, conf.NameserverToken)
-								if e != nil {
-									log.Warn("RemoveRecords: %v", e)
-									return
-								}
-								domain, e := common.HostToSNI(model.GetFirstHost(old.Hosts), config.GetConfig().Host)
-								if e != nil {
-									log.Warn("RemoveRecords: %v", e)
-									return
-								}
-								if e = ns.RemoveRecords(context.Background(), domain); e != nil {
-									log.Warn("RemoveRecords: %v", e)
-								}
+							domain, e := common.HostToSNI(model.GetFirstHost(old.Hosts), config.GetConfig().Host)
+							if e != nil {
+								log.Warn("RemoveRecords: %v", e)
+								return
 							}
+							domainsToRemove = append(domainsToRemove, domain)
 						}
 					}
 				}
@@ -179,5 +173,29 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 	if err := db.DB().Update(f); err != nil {
 		return fmt.Errorf("RegisterServer: %w", err)
 	}
+	removeRecords(domainsToRemove)
 	return nil
+}
+
+func removeRecords(domains []string) {
+	domains = common.Deduplicate(domains)
+	if len(domains) == 0 {
+		return
+	}
+	conf := config.GetConfig()
+	if conf.NameserverName == "" || conf.NameserverToken == "" {
+		return
+	}
+	ns, err := nameserver.NewNameserver(conf.NameserverName, conf.NameserverToken)
+	if err != nil {
+		log.Warn("RemoveRecords: %v", err)
+		return
+	}
+	for _, domain := range domains {
+		ctx, cancel := context.WithTimeout(context.Background(), removeRecordsTimeout)
+		if err = ns.RemoveRecords(ctx, domain); err != nil {
+			log.Warn("RemoveRecords: %v", err)
+		}
+		cancel()
+	}
 }

@@ -35,21 +35,40 @@ type ServerSyncBox struct {
 	syncCancel  map[string]func()
 	mu          sync.Mutex
 	closed      chan struct{}
+	closeOnce   sync.Once
+
+	getServerByTicket   func(*bolt.Tx, string) (model.Server, error)
+	getPassagesByServer func(*bolt.Tx, string) []model.Passage
+	newManager          func(manager.Dialer, manager.ManageArgument) (manager.Manager, error)
 }
 
 func NewServerSyncBox() *ServerSyncBox {
 	return &ServerSyncBox{
-		waitingSync: make(chan struct{}, 1),
-		box:         make(map[string]chan struct{}),
-		lastSync:    make(map[string]time.Time),
-		syncCancel:  make(map[string]func()),
+		waitingSync:         make(chan struct{}, 1),
+		box:                 make(map[string]chan struct{}),
+		lastSync:            make(map[string]time.Time),
+		syncCancel:          make(map[string]func()),
+		closed:              make(chan struct{}),
+		getServerByTicket:   GetServerByTicket,
+		getPassagesByServer: GetPassagesByServer,
+		newManager:          manager.NewManager,
 	}
 }
 
 func (b *ServerSyncBox) ReqSync(serverTicket string) {
 	log.Trace("ReqSync: tic: %v", serverTicket)
+	select {
+	case <-b.closed:
+		return
+	default:
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	select {
+	case <-b.closed:
+		return
+	default:
+	}
 	if cancel, ok := b.syncCancel[serverTicket]; ok {
 		cancel()
 		delete(b.syncCancel, serverTicket)
@@ -72,44 +91,65 @@ func (b *ServerSyncBox) ReqSync(serverTicket string) {
 }
 
 func (b *ServerSyncBox) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	select {
-	case <-b.closed:
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
 		close(b.closed)
-	default:
-	}
+		for _, cancel := range b.syncCancel {
+			cancel()
+		}
+		b.mu.Unlock()
+	})
 	return nil
 }
 
 func (b *ServerSyncBox) CleanBackground() {
+	b.cleanExpired()
+	ticker := time.NewTicker(ServerSyncBoxCleanTimeout)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-b.closed:
 			return
-		default:
-			b.mu.Lock()
-			var toRemove []string
-			for ticket := range b.lastSync {
-				if time.Since(b.lastSync[ticket]) > ServerSyncBoxCleanTimeout {
-					toRemove = append(toRemove, ticket)
-				}
-			}
-			for _, ticket := range toRemove {
-				delete(b.lastSync, ticket)
-				if _, ok := b.box[ticket]; ok {
-					delete(b.box, ticket)
-				}
-			}
-			b.mu.Unlock()
+		case <-ticker.C:
+			b.cleanExpired()
+		}
+	}
+}
+
+func (b *ServerSyncBox) cleanExpired() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var toRemove []string
+	for ticket := range b.lastSync {
+		if time.Since(b.lastSync[ticket]) > ServerSyncBoxCleanTimeout {
+			toRemove = append(toRemove, ticket)
+		}
+	}
+	for _, ticket := range toRemove {
+		delete(b.lastSync, ticket)
+		if _, ok := b.box[ticket]; ok {
+			delete(b.box, ticket)
 		}
 	}
 }
 
 func (b *ServerSyncBox) SyncBackground() {
 	var wg sync.WaitGroup
-	for range b.waitingSync {
+	for {
+		select {
+		case <-b.closed:
+			wg.Wait()
+			return
+		case <-b.waitingSync:
+		}
 		b.mu.Lock()
+		select {
+		case <-b.closed:
+			b.mu.Unlock()
+			wg.Wait()
+			return
+		default:
+		}
 		log.Trace("Sync Scan")
 		for ticket, ch := range b.box {
 			select {
@@ -132,13 +172,13 @@ func (b *ServerSyncBox) SyncBackground() {
 						}
 						wg.Done()
 					}()
-					svr, err := GetServerByTicket(nil, ticket)
+					svr, err := b.getServerByTicket(nil, ticket)
 					if err != nil {
 						log.Info("SyncBackground: GetServerByTicket: %v", err)
 						return
 					}
 					log.Trace("Sync: tic: %v: %v", ticket, svr.Name)
-					mng, err := manager.NewManager(ChooseDialer(svr), manager.ManageArgument{
+					mng, err := b.newManager(ChooseDialer(svr), manager.ManageArgument{
 						Host:       model.GetFirstHost(svr.Hosts),
 						Port:       strconv.Itoa(svr.Port),
 						RootDomain: config.GetConfig().Host,
@@ -157,7 +197,7 @@ func (b *ServerSyncBox) SyncBackground() {
 					}()
 					subCtx, subCancel := context.WithTimeout(ctx, 15*time.Second)
 					defer subCancel()
-					passages := GetPassagesByServer(nil, svr.Ticket)
+					passages := b.getPassagesByServer(nil, svr.Ticket)
 					if err = mng.SyncPassages(subCtx, passages); err != nil {
 						//log.Trace("SyncDone(error): tic: %v: %v", ticket, svr.Name)
 						switch {
@@ -177,7 +217,18 @@ func (b *ServerSyncBox) SyncBackground() {
 		}
 		b.mu.Unlock()
 		wg.Wait()
-		time.Sleep(5 * time.Second)
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-b.closed:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-timer.C:
+		}
 	}
 }
 

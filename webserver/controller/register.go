@@ -46,12 +46,12 @@ func hostValidator(str string) error {
 	return nil
 }
 
-func waitForDNSRecord(ctx context.Context, domain string, lookup func(string) ([]string, error), interval time.Duration) error {
+func waitForDNSRecord(ctx context.Context, domain string, lookup func(context.Context, string) ([]string, error), interval time.Duration) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		ips, err := lookup(domain)
+		ips, err := lookup(ctx, domain)
 		if err == nil && len(ips) > 0 {
 			return nil
 		}
@@ -103,7 +103,7 @@ func PostRegister(c *gin.Context) {
 
 			log.Info("Waiting for DNS record")
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			err = waitForDNSRecord(ctx, domain, resolver.LookupHost, 500*time.Millisecond)
+			err = waitForDNSRecord(ctx, domain, resolver.LookupHostContext, 500*time.Millisecond)
 			cancel()
 			if err != nil {
 				log.Error("timeout for waiting for DNS record: %v", err)
