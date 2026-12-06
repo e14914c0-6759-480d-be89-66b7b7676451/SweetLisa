@@ -30,68 +30,18 @@ func GoBackgrounds() {
 	})()
 
 	// remove expired user tickets.
-	// remove server/relay tickets that have not been seen for a long time
-	go ExpireCleanBackground(model.BucketTicket, 1*time.Hour, func(tx *bolt.Tx, b []byte, now time.Time) (clean bool, chatToSync []string) {
-		var ticObj model.Ticket
-		err := jsoniter.Unmarshal(b, &ticObj)
-		if err != nil {
-			log.Warn("clean ticket: %v", err)
-			return false, nil
-		}
-		// there is still 7*24 hours for renewal
-		if common.Expired(ticObj.ExpireAt.Add(7 * 24 * time.Hour)) {
-			// really delete
-			return true, []string{ticObj.ChatIdentifier}
-		}
-		// we only sync at the first 3 hours because the sync costs a lot
-		if common.Expired(ticObj.ExpireAt.Add(3 * time.Hour)) {
-			return false, nil
-		}
-		if common.Expired(ticObj.ExpireAt) {
-			// just sync for disabling
-			return false, []string{ticObj.ChatIdentifier}
-		}
-		switch ticObj.Type {
-		case model.TicketTypeRelay, model.TicketTypeServer:
-			bkt := tx.Bucket([]byte(model.BucketServer))
-			if bkt == nil {
-				break
-			}
-			b := bkt.Get([]byte(ticObj.Ticket))
-			if b == nil {
-				break
-			}
-			var server model.Server
-			if err := jsoniter.Unmarshal(b, &server); err != nil {
-				break
-			}
-			if now.Sub(server.LastSeen) >= 35*24*time.Hour {
-				log.Info("remove server ticket %v because of long time no see", server.Name)
-				return true, []string{ticObj.ChatIdentifier}
-			}
-		}
-		return false, nil
-	})()
+	go ExpireCleanBackground(model.BucketTicket, time.Hour, cleanExpiredUserTicket)()
 
 	// remove servers/relays that have not been seen for a long time
-	go ExpireCleanBackground(model.BucketServer, 1*time.Hour, func(tx *bolt.Tx, b []byte, now time.Time) (expired bool, chatToSync []string) {
-		var server model.Server
-		if err := jsoniter.Unmarshal(b, &server); err != nil {
-			return false, nil
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			if err := cleanInactiveServersOnce(now); err != nil {
+				log.Warn("Clean bucket %v: %v", model.BucketServer, err)
+			}
 		}
-		var ticObj model.Ticket
-		bkt := tx.Bucket([]byte(model.BucketTicket))
-		if bkt == nil {
-			return false, nil
-		}
-		if err := jsoniter.Unmarshal(bkt.Get([]byte(server.Ticket)), &ticObj); err != nil {
-			return false, nil
-		}
-		if now.Sub(server.LastSeen) >= 35*24*time.Hour {
-			return true, []string{ticObj.ChatIdentifier}
-		}
-		return false, nil
-	})()
+	}()
 
 	// ping at intervals
 	go TickUpdateBackground(model.BucketServer, 1*time.Minute, func(b []byte, now time.Time) (todo func(wtx *bolt.Tx, b []byte) []byte) {
@@ -189,7 +139,6 @@ func GoBackgrounds() {
 	})()
 
 	// remove expired feeds
-	// FIXME: remove DNS record after revoking
 	go TickUpdateBackground(model.BucketFeed, 1*time.Hour, func(b []byte, now time.Time) (todo func(wtx *bolt.Tx, b []byte) []byte) {
 		return func(wtx *bolt.Tx, b []byte) []byte {
 			var feed model.ChatFeed
@@ -270,6 +219,46 @@ func SyncAll() {
 var serviceReqSyncPassagesByChatIdentifier = service.ReqSyncPassagesByChatIdentifier
 var reqSyncPassagesByChatIdentifier = serviceReqSyncPassagesByChatIdentifier
 
+const serverInactiveTTL = 35 * 24 * time.Hour
+
+func cleanExpiredUserTicket(_ *bolt.Tx, b []byte, _ time.Time) (clean bool, chatToSync []string) {
+	var ticObj model.Ticket
+	if err := jsoniter.Unmarshal(b, &ticObj); err != nil {
+		log.Warn("clean ticket: %v", err)
+		return false, nil
+	}
+	if ticObj.Type != model.TicketTypeUser || ticObj.ExpireAt.IsZero() {
+		return false, nil
+	}
+	// there is still 7*24 hours for renewal
+	if common.Expired(ticObj.ExpireAt.Add(7 * 24 * time.Hour)) {
+		// really delete
+		return true, []string{ticObj.ChatIdentifier}
+	}
+	// we only sync at the first 3 hours because the sync costs a lot
+	if common.Expired(ticObj.ExpireAt.Add(3 * time.Hour)) {
+		return false, nil
+	}
+	if common.Expired(ticObj.ExpireAt) {
+		// just sync for disabling
+		return false, []string{ticObj.ChatIdentifier}
+	}
+	return false, nil
+}
+
+func cleanInactiveServersOnce(now time.Time) error {
+	chatToSync, err := service.CleanInactiveServers(now, serverInactiveTTL)
+	if err != nil {
+		return err
+	}
+	for _, chatIdentifier := range chatToSync {
+		if err := reqSyncPassagesByChatIdentifier(nil, chatIdentifier, true); err != nil {
+			log.Warn("sync passages: %v: chat: %v", err, chatIdentifier)
+		}
+	}
+	return nil
+}
+
 func ExpireCleanBackground(bucket string, cleanInterval time.Duration, f func(tx *bolt.Tx, b []byte, now time.Time) (clean bool, chatToSync []string)) func() {
 	return func() {
 		ticker := time.NewTicker(cleanInterval)
@@ -293,7 +282,7 @@ func expireCleanOnce(bucket string, now time.Time, f func(tx *bolt.Tx, b []byte,
 		if err = bkt.ForEach(func(k, b []byte) error {
 			clean, chat := f(tx, b, now)
 			if clean {
-				listClean = append(listClean, k)
+				listClean = append(listClean, append([]byte(nil), k...))
 			}
 			chatToSync = append(chatToSync, chat...)
 			return nil

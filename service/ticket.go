@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/common"
+	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/config"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/db"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/model"
 	"github.com/e14914c0-6759-480d-be89-66b7b7676451/SweetLisa/pkg/log"
@@ -135,21 +136,29 @@ func RevokeTicket(wtx *bolt.Tx, ticket string, chatIdentifier string) (err error
 		if ticObj.ChatIdentifier != chatIdentifier {
 			return ErrInvalidTicket
 		}
-		switch ticObj.Type {
-		case model.TicketTypeServer, model.TicketTypeRelay:
-			svrBkt := tx.Bucket([]byte(model.BucketServer))
-			if svrBkt != nil {
-				// some server/relay type tickets have not yet registered.
-				// so ignore the error.
-				_ = svrBkt.Delete([]byte(ticket))
-			}
-		default:
-		}
-		ticBkt, err := tx.CreateBucketIfNotExists([]byte(model.BucketTicket))
-		if err != nil {
+		key := []byte(ticket)
+		if err := tx.Bucket([]byte(model.BucketTicket)).Delete(key); err != nil {
 			return err
 		}
-		return ticBkt.Delete([]byte(ticket))
+		if ticObj.Type == model.TicketTypeServer || ticObj.Type == model.TicketTypeRelay {
+			svrBkt := tx.Bucket([]byte(model.BucketServer))
+			if svrBkt != nil {
+				var candidate string
+				if b := svrBkt.Get(key); b != nil {
+					var server model.Server
+					if err := jsoniter.Unmarshal(b, &server); err == nil {
+						candidate = serverManagedDomain(server, config.GetConfig().Host)
+					}
+				}
+				if err := svrBkt.Delete(key); err != nil {
+					return err
+				}
+				if candidate != "" {
+					tx.OnCommit(func() { removeUnusedRecords([]string{candidate}) })
+				}
+			}
+		}
+		return nil
 	}
 	if wtx != nil {
 		return f(wtx)

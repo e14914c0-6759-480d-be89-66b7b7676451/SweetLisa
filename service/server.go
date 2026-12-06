@@ -12,10 +12,14 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	bolt "go.etcd.io/bbolt"
 	"net/netip"
+	"strings"
+	"sync"
 	"time"
 )
 
 const removeRecordsTimeout = 20 * time.Second
+
+var dnsMu sync.Mutex
 
 func GetServerByTicket(tx *bolt.Tx, ticket string) (server model.Server, err error) {
 	f := func(tx *bolt.Tx) error {
@@ -88,10 +92,12 @@ func GetServersByChatIdentifier(tx *bolt.Tx, chatIdentifier string, includeRelay
 }
 
 func AssignSubDomain(ip netip.Addr) (err error) {
-	domain, _ := common.HostToSNI(ip.String(), config.GetConfig().Host)
+	conf := config.GetConfig()
+	domain, _ := common.HostToSNI(ip.String(), strings.TrimSuffix(conf.Host, "."))
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	conf := config.GetConfig()
 	ns, err := nameserver.NewNameserver(conf.NameserverName, conf.NameserverToken)
 	if err != nil {
 		return err
@@ -101,14 +107,21 @@ func AssignSubDomain(ip netip.Addr) (err error) {
 
 // RegisterServer save the server in db
 func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
-	var domainsToRemove []string
 	f := func(tx *bolt.Tx) error {
+		ticObj, err := GetValidTicketObj(tx, server.Ticket)
+		if err != nil {
+			return err
+		}
+		if ticObj.Type != model.TicketTypeServer && ticObj.Type != model.TicketTypeRelay {
+			return ErrInvalidTicket
+		}
 		bkt, err := tx.CreateBucketIfNotExists([]byte(model.BucketServer))
 		if err != nil {
 			return err
 		}
 		// register a new server
 		var old model.Server
+		var candidateDomain string
 		if bOld := bkt.Get([]byte(server.Ticket)); bOld == nil {
 			defer func() {
 				if err == nil {
@@ -122,26 +135,21 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 			if err := jsoniter.Unmarshal(bOld, &old); err != nil {
 				return err
 			}
-			defer func() {
-				if err == nil {
-					if old.Argument.InfoHash() != server.Argument.InfoHash() {
-						// server info changed
+			if old.Argument.InfoHash() != server.Argument.InfoHash() {
+				defer func() {
+					if err == nil {
 						log.Info("server %v info changed. from %v to %v", old.Argument, server.Argument)
 						if err = AddFeedServer(tx, server, ServerActionServerInfoChanged); err != nil {
 							log.Error("AddFeedServer:", err)
 						}
-						// remove old records
-						if model.ProtocolWithTLS(old.Argument.Protocol) || model.GetFirstHost(old.Hosts) != model.GetFirstHost(server.Hosts) {
-							domain, e := common.HostToSNI(model.GetFirstHost(old.Hosts), config.GetConfig().Host)
-							if e != nil {
-								log.Warn("RemoveRecords: %v", e)
-								return
-							}
-							domainsToRemove = append(domainsToRemove, domain)
-						}
 					}
-				}
-			}()
+				}()
+			}
+
+			rootDomain := config.GetConfig().Host
+			if oldManaged := serverManagedDomain(old, rootDomain); oldManaged != "" && oldManaged != serverManagedDomain(server, rootDomain) {
+				candidateDomain = oldManaged
+			}
 		}
 		if old.FailureCount >= model.MaxFailureCount {
 			server.LastSeen = old.LastSeen
@@ -161,7 +169,13 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 		if err != nil {
 			return err
 		}
-		return bkt.Put([]byte(server.Ticket), b)
+		if err := bkt.Put([]byte(server.Ticket), b); err != nil {
+			return err
+		}
+		if candidateDomain != "" {
+			tx.OnCommit(func() { removeUnusedRecords([]string{candidateDomain}) })
+		}
+		return nil
 	}
 	if wtx != nil {
 		if err := f(wtx); err != nil {
@@ -173,17 +187,152 @@ func RegisterServer(wtx *bolt.Tx, server model.Server) (err error) {
 	if err := db.DB().Update(f); err != nil {
 		return fmt.Errorf("RegisterServer: %w", err)
 	}
-	removeRecords(domainsToRemove)
 	return nil
 }
 
-func removeRecords(domains []string) {
-	domains = common.Deduplicate(domains)
-	if len(domains) == 0 {
+func serverManagedDomain(server model.Server, rootDomain string) string {
+	rootDomain = strings.TrimSuffix(rootDomain, ".")
+	if rootDomain == "" || !model.ProtocolWithTLS(server.Argument.Protocol) {
+		return ""
+	}
+	if server.Argument.Protocol == model.ProtocolAnyTLS && common.SimplyGetParam(server.Argument.Method, "sni") != "" {
+		return ""
+	}
+	ip, err := netip.ParseAddr(model.GetFirstHost(server.Hosts))
+	if err != nil || !ip.Is4() {
+		return ""
+	}
+	domain, _ := common.HostToSNI(ip.String(), rootDomain)
+	return domain
+}
+
+func filterUnusedDomains(svrBkt *bolt.Bucket, candidates []string, rootDomain string) []string {
+	pending := make(map[string]struct{}, len(candidates))
+	for _, domain := range candidates {
+		pending[strings.ToLower(strings.TrimSuffix(domain, "."))] = struct{}{}
+	}
+	if svrBkt != nil && len(pending) != 0 {
+		c := svrBkt.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var server model.Server
+			if err := jsoniter.Unmarshal(v, &server); err != nil {
+				log.Warn("check server DNS usage: %v", err)
+				return nil
+			}
+			if domain := serverManagedDomain(server, rootDomain); domain != "" {
+				delete(pending, strings.ToLower(domain))
+			}
+			for _, host := range model.GetHosts(server.Hosts) {
+				delete(pending, strings.ToLower(strings.TrimSuffix(host, ".")))
+			}
+			if len(pending) == 0 {
+				return nil
+			}
+		}
+	}
+	var unused []string
+	for _, domain := range candidates {
+		key := strings.ToLower(strings.TrimSuffix(domain, "."))
+		if _, ok := pending[key]; ok {
+			delete(pending, key)
+			unused = append(unused, domain)
+		}
+	}
+	return unused
+}
+
+// CleanInactiveServers removes inactive servers and their tickets, and removes servers without tickets.
+func CleanInactiveServers(now time.Time, maxInactive time.Duration) (chatToSync []string, err error) {
+	var candidateDomains []string
+	if err := db.DB().Update(func(tx *bolt.Tx) error {
+		svrBkt := tx.Bucket([]byte(model.BucketServer))
+		if svrBkt == nil {
+			return nil
+		}
+		ticBkt := tx.Bucket([]byte(model.BucketTicket))
+		rootDomain := config.GetConfig().Host
+		var serverKeysToDel, ticketKeysToDel [][]byte
+		_ = svrBkt.ForEach(func(k, v []byte) error {
+			var server model.Server
+			if err := jsoniter.Unmarshal(v, &server); err != nil {
+				log.Warn("clean server: %v", err)
+				return nil
+			}
+			var ticket model.Ticket
+			var hasTicket bool
+			if ticBkt != nil {
+				if b := ticBkt.Get(k); b != nil {
+					if err := jsoniter.Unmarshal(b, &ticket); err != nil {
+						log.Warn("clean ticket for server %v: %v", server.Name, err)
+						return nil
+					}
+					hasTicket = true
+				}
+			}
+			if now.Sub(server.LastSeen) < maxInactive && hasTicket {
+				return nil
+			}
+
+			keyCopy := append([]byte(nil), k...)
+			serverKeysToDel = append(serverKeysToDel, keyCopy)
+			if hasTicket && (ticket.Type == model.TicketTypeServer || ticket.Type == model.TicketTypeRelay) {
+				log.Info("remove server %v because of long time no see", server.Name)
+				ticketKeysToDel = append(ticketKeysToDel, keyCopy)
+				if ticket.ChatIdentifier != "" {
+					chatToSync = append(chatToSync, ticket.ChatIdentifier)
+				}
+			} else if !hasTicket {
+				log.Info("remove orphaned server %v without ticket", server.Name)
+			}
+			if domain := serverManagedDomain(server, rootDomain); domain != "" {
+				candidateDomains = append(candidateDomains, domain)
+			}
+			return nil
+		})
+		if len(serverKeysToDel) == 0 {
+			return nil
+		}
+		for _, key := range serverKeysToDel {
+			if err := svrBkt.Delete(key); err != nil {
+				return err
+			}
+		}
+		for _, key := range ticketKeysToDel {
+			if err := ticBkt.Delete(key); err != nil {
+				return err
+			}
+		}
+		if len(chatToSync) > 1 {
+			chatToSync = common.Deduplicate(chatToSync)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	removeUnusedRecords(candidateDomains)
+	return chatToSync, nil
+}
+
+func removeUnusedRecords(candidates []string) {
+	if len(candidates) == 0 {
 		return
 	}
 	conf := config.GetConfig()
 	if conf.NameserverName == "" || conf.NameserverToken == "" {
+		return
+	}
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	// shortcut: only registrations committed before this check protect DNS, reserve names during provisioning to protect pending registrations.
+	var domains []string
+	if err := db.DB().View(func(tx *bolt.Tx) error {
+		domains = filterUnusedDomains(tx.Bucket([]byte(model.BucketServer)), candidates, conf.Host)
+		return nil
+	}); err != nil {
+		log.Warn("check server DNS usage: %v", err)
+		return
+	}
+	if len(domains) == 0 {
 		return
 	}
 	ns, err := nameserver.NewNameserver(conf.NameserverName, conf.NameserverToken)
