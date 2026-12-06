@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"sync"
@@ -24,7 +25,10 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const ServerSyncBoxCleanTimeout = 6 * time.Hour
+const (
+	ServerSyncBoxCleanTimeout = 6 * time.Hour
+	multiHostFallbackDelay    = time.Second
+)
 
 var CNProxyNotSetErr = fmt.Errorf("cnproxy is not set")
 
@@ -307,20 +311,35 @@ func ReqSyncPassagesByChatIdentifier(tx *bolt.Tx, chatIdentifier string, include
 	return nil
 }
 
-// ChooseDialer choose CNProxy dialer for servers in China, and net.Dialer for others
+// ChooseDialer selects direct or CN proxy dialing for each server host.
 func ChooseDialer(server model.Server) netproxy.Dialer {
 	cnDialer, err := GetCNProxyDialer()
-	if err != nil {
-		if !errors.Is(err, CNProxyNotSetErr) {
-			log.Warn("ChooseDialer: %v", err)
-		}
+	if err != nil && !errors.Is(err, CNProxyNotSetErr) {
+		log.Warn("ChooseDialer: %v", err)
+	}
+	hosts := model.GetHosts(server.Hosts)
+	if len(hosts) == 0 {
 		return direct.SymmetricDirect
 	}
-	ip := model.GetFirstHost(server.Hosts)
+	if len(hosts) == 1 {
+		return chooseDialerForHost(context.Background(), hosts[0], cnDialer)
+	}
+	return &multiHostDialer{hosts: hosts, cnDialer: cnDialer}
+}
+
+func chooseDialerForHost(ctx context.Context, host string, cnDialer proxy.Dialer) netproxy.Dialer {
+	if cnDialer == nil {
+		return direct.SymmetricDirect
+	}
+	ip := host
 	if net.ParseIP(ip) == nil {
-		ips, err := net.LookupHost(ip)
+		ips, err := net.DefaultResolver.LookupHost(ctx, host)
 		if err != nil {
 			log.Debug("ChooseDialer: %v", err)
+			return direct.SymmetricDirect
+		}
+		if len(ips) == 0 {
+			log.Debug("ChooseDialer: no IP addresses for %v", host)
 			return direct.SymmetricDirect
 		}
 		ip = ips[0]
@@ -330,6 +349,120 @@ func ChooseDialer(server model.Server) netproxy.Dialer {
 	}
 	log.Trace("ChooseDialer: use CN-proxy for %v", ip)
 	return &manager.DialerConverter{Dialer: cnDialer}
+}
+
+// UDP dials connect locally without exchanging packets, so fallback only covers dial-time errors.
+type multiHostDialer struct {
+	hosts    []string
+	cnDialer proxy.Dialer
+	dial     func(ctx context.Context, host, network, addr string) (netproxy.Conn, error) // nil in production
+}
+
+func (d *multiHostDialer) DialContext(ctx context.Context, network, addr string) (netproxy.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var cnDialer proxy.Dialer
+	if d.cnDialer != nil {
+		mn, err := netproxy.ParseMagicNetwork(network)
+		if err != nil {
+			return nil, err
+		}
+		if mn.Network == "tcp" {
+			cnDialer = d.cnDialer
+		}
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	defer dialCancel()
+
+	type dialResult struct {
+		idx  int
+		conn netproxy.Conn
+		err  error
+	}
+	resCh := make(chan dialResult)
+	errs := make([]error, len(d.hosts))
+	start := func(idx int) {
+		go func() {
+			if dialCtx.Err() != nil {
+				return
+			}
+			// The fallback timer can fire before the context's deadline cancellation runs.
+			if deadline, ok := dialCtx.Deadline(); ok && !time.Now().Before(deadline) {
+				return
+			}
+			host := d.hosts[idx]
+			targetAddr := net.JoinHostPort(host, port)
+			var conn netproxy.Conn
+			var err error
+			if d.dial != nil {
+				conn, err = d.dial(dialCtx, host, network, targetAddr)
+			} else {
+				dialer := chooseDialerForHost(dialCtx, host, cnDialer)
+				if dialer == direct.SymmetricDirect {
+					// The shared outbound dialer mutates its TCP resolver during each dial.
+					dialer = direct.NewDirectDialerLaddr(netip.Addr{}, direct.Option{})
+				}
+				conn, err = dialer.DialContext(dialCtx, network, targetAddr)
+			}
+			select {
+			case resCh <- dialResult{idx: idx, conn: conn, err: err}:
+			case <-dialCtx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+
+	start(0)
+	nextIdx, failed := 1, 0
+	timer := time.NewTimer(multiHostFallbackDelay)
+	defer timer.Stop()
+	timerC := timer.C
+	for {
+		select {
+		case res := <-resCh:
+			if res.err == nil {
+				if err := ctx.Err(); err != nil {
+					_ = res.conn.Close()
+					return nil, err
+				}
+				return res.conn, nil
+			}
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			errs[res.idx] = res.err
+			failed++
+			if failed == len(d.hosts) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, errors.Join(errs...)
+			}
+		case <-timerC:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if nextIdx < len(d.hosts) {
+			start(nextIdx)
+			nextIdx++
+			if nextIdx < len(d.hosts) {
+				timer.Reset(multiHostFallbackDelay)
+			} else {
+				timer.Stop()
+				timerC = nil
+			}
+		}
+	}
 }
 
 func GetCNProxyDialer() (proxy.Dialer, error) {

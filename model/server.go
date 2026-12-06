@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -139,12 +140,25 @@ func (l *BandwidthLimit) Reset() {
 	l.ResetMonth = now.Month()
 }
 
-func GetFirstHost(host string) string {
-	fields := strings.SplitN(host, ",", 2)
-	if len(fields) == 0 {
-		return ""
+func GetFirstHost(hosts string) string {
+	for host := range strings.SplitSeq(hosts, ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			return host
+		}
 	}
-	return fields[0]
+	return ""
+}
+
+func GetHosts(hosts string) []string {
+	var result []string
+	for host := range strings.SplitSeq(hosts, ",") {
+		host = strings.TrimSpace(host)
+		if host == "" || slices.Contains(result, host) {
+			continue
+		}
+		result = append(result, host)
+	}
+	return result
 }
 
 func GetUserArgument(serverTicket, userTicket string, mngrArg Argument) Argument {
